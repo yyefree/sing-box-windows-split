@@ -1,0 +1,21 @@
+# 二进制与运行时产物
+*.exe
+*.dll
+*.log
+*.pid
+
+# 备份与本地覆盖
+*.bak
+*.bak-*
+*.bak_*
+config.json
+config.tun-on.json.bak*
+config.tun-off.json.bak*
+
+# 编辑器与系统
+.vscode/
+.idea/
+*.swp
+Thumbs.db
+desktop.ini
+.DS_Store

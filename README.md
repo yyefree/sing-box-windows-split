@@ -1,0 +1,213 @@
+# sing-box Windows 分流方案
+
+一套在 **Windows 11** 上开箱可用的 [sing-box](https://github.com/SagerNet/sing-box) 本机分流配置与 PowerShell 管理脚本。
+
+核心目标：**DNS 去污染 + 境内直连 / 境外走代理 + 国内 IPv6 保留 + 境外 IPv6 静默丢弃**，同时提供系统代理与 TUN 两种接管模式，以及一个命令管理启停、节点切换、状态自检的脚本。
+
+> 仓库内所有代理服务器地址均已脱敏为文档保留网段（`203.0.113.0/24`），使用前必须替换为你自己的节点。
+
+## 特性
+
+| 能力 | 实现方式 |
+| --- | --- |
+| DNS 去污染 | 分流 DNS：`geosite-cn` 走阿里 `223.5.5.5`，其余走 Cloudflare DoH 并经代理出站 |
+| 按域名/地域分流 | `geosite-cn` + `geoip-cn` 规则集命中即 `direct`，其余 `final: proxy` |
+| 国内 IPv6 可用 | 保留国内 AAAA 解析结果，v6 直连不被拦截 |
+| 境外 IPv6 丢弃 | 逻辑规则 `ip_version=6 AND NOT geoip-cn` → `reject`，避免走代理的 v6 握手劣化 |
+| 客户端兼容的 AAAA 策略 | 全域 AAAA 查询返回 `predefined` 空应答（NOERROR），而非 `REFUSED` |
+| 双接管模式 | `config.tun-on.json` 全局接管（覆盖 WSL2 / 安卓模拟器）；`config.tun-off.json` 仅代理端口 |
+| 系统级接管自动化 | 一键写注册表系统代理、`netsh` 切换系统 DNS 并可在关闭时还原 DHCP |
+| 节点热切换 | 内置 `selector` 出站，通过 `clash_api`（127.0.0.1:9091）查询与切换 |
+| 开机自启 | 计划任务 + `sb.ps1 autostart`，等待网络就绪后依次恢复内核、代理、DNS |
+
+## 目录结构
+
+```
+sing-box-windows-split/
+├── configs/
+│   ├── config.tun-on.json     # TUN 全局接管配置（推荐）
+│   └── config.tun-off.json    # 关闭 TUN，仅保留 mixed / dns 端口
+├── rulesets/
+│   ├── geosite-cn.srs         # 域名规则集（binary 格式）
+│   └── geoip-cn.srs           # IP 规则集（binary 格式）
+├── scripts/
+│   ├── sb.ps1                 # 主管理脚本
+│   ├── install.ps1            # 部署配置与规则集到运行目录
+│   └── register-autostart.ps1 # 注册/删除开机自启计划任务
+├── docs/
+│   └── architecture.md        # 分流链路、验证方法与排错
+├── .gitignore
+├── LICENSE
+└── README.md
+```
+
+## 快速开始
+
+### 1. 前置条件
+
+- Windows 10 / 11，管理员权限（切换 TUN 与系统 DNS 需要）
+- PowerShell 5.1 及以上
+- sing-box **1.14.x**（配置语法与该版本对齐，低版本部分字段不兼容）
+- `wintun.dll`（TUN 模式必需，从 [Wintun](https://www.wintun.net/) 获取）
+
+### 2. 获取并部署
+
+```powershell
+git clone https://github.com/yyefree/sing-box-windows-split.git
+cd sing-box-windows-split
+
+# 把 sing-box.exe 与 wintun.dll 放到目标运行目录（示例用默认目录）
+$dest = "$env:LOCALAPPDATA\sing-box"
+New-Item -ItemType Directory -Path $dest -Force | Out-Null
+Copy-Item .\sing-box.exe, .\wintun.dll $dest
+
+# 部署配置、规则集与脚本
+.\scripts\install.ps1 -Dest $dest -Force
+```
+
+### 3. 填入自己的节点
+
+编辑 `<运行目录>\config.json` 的 `outbounds`，把 `203.0.113.10` 这类占位地址替换为你的服务器：
+
+```json
+{
+  "type": "http",
+  "tag": "sg01",
+  "server": "203.0.113.10",
+  "server_port": 443,
+  "tls": { "enabled": true, "insecure": true }
+}
+```
+
+同时按需调整 `proxy` 选择器的 `outbounds` 列表与 `default`。
+
+### 4. 校准网卡名
+
+脚本默认网卡名为 `WLAN`（无线）。有线环境通常是 `以太网` / `Ethernet`，用参数覆盖即可：
+
+```powershell
+.\sb.ps1 all on -Iface '以太网'
+```
+
+### 5. 启动
+
+```powershell
+# 管理员 PowerShell
+.\sb.ps1 status          # 先看当前状态
+.\sb.ps1 all on          # 启动内核 + 系统代理 + 系统 DNS
+.\sb.ps1 trace           # 验证出口 IP
+```
+
+### 6. 开机自启（可选）
+
+```powershell
+.\scripts\register-autostart.ps1 -DelaySeconds 20 -Iface 'WLAN'
+```
+
+## 配置说明
+
+### DNS
+
+| tag | 类型 | 地址 | 用途 |
+| --- | --- | --- | --- |
+| `dns-direct` | udp | `223.5.5.5` | 国内域名直连解析，同时作为 `default_domain_resolver` |
+| `dns-proxy` | https | `1.1.1.1` | 境外域名走 DoH，`detour: proxy` 经代理出站 |
+
+DNS 规则按顺序生效：
+
+1. `rule_set: geosite-cn` → `dns-direct`（国内域名不下发到境外 DoH）
+2. `query_type: AAAA` → `action: predefined`（空应答，见下文"坑与版本差异"）
+3. 其余 → `final: dns-proxy`，且 `strategy: prefer_ipv4`
+
+### 路由
+
+| 顺序 | 规则 | 动作 |
+| --- | --- | --- |
+| 1 | `action: sniff` | 嗅探域名 / 协议 |
+| 2 | `protocol: dns` | `hijack-dns`，接管 53 端口查询 |
+| 3 | `network: udp, port: 443` | `reject`，阻断 QUIC，强制回落 TCP |
+| 4 | `ip_is_private: true` | `direct`，内网地址不走代理 |
+| 5 | `geosite-cn` 或 `geoip-cn` | `direct` |
+| 6 | `ip_version: 6` 且 **不** 属 `geoip-cn` | `reject` |
+| — | `final` | `proxy` |
+
+### 入站端口
+
+| tag | 类型 | 监听 | 说明 |
+| --- | --- | --- | --- |
+| `tun-in` | tun | `172.19.0.1/30`、`fdfe:dcba:9876::1/126` | MTU 9000，gvisor 栈，`auto_route`，排除私网段；仅 TUN 开启档存在 |
+| `mixed-in` | mixed | `127.0.0.1:5330` | HTTP / SOCKS 混合端口，供系统代理使用 |
+| `dns-in` | direct | `127.0.0.1:5333` | 本地 DNS 测试入口 |
+| `dns-in-sys` | direct | `127.0.0.2:53` | 系统 DNS 接管（IPv4） |
+| `dns-in-sys6` | direct | `::1:53` | 系统 DNS 接管（IPv6） |
+
+`clash_api` 监听 `127.0.0.1:9091`，仅本机可达。
+
+## 脚本命令
+
+```powershell
+.\sb.ps1 status              # 内核 / 端口 / TUN / 系统代理 / 系统 DNS / 当前节点
+.\sb.ps1 start|stop|restart  # 内核启停
+.\sb.ps1 proxy on|off        # 系统代理开关（HKCU Internet Settings）
+.\sb.ps1 dns on|off          # 系统 DNS 接管 / 还原为 DHCP
+.\sb.ps1 all on|off          # 代理 + DNS 一起操作
+.\sb.ps1 tun on|off          # 切换 TUN 配置档并重启内核
+.\sb.ps1 node [名称]         # 查看或切换出口节点
+.\sb.ps1 trace               # 查询出口 IP 与地区
+.\sb.ps1 log [行数]          # 查看日志尾部
+.\sb.ps1 autostart           # 自启流程：等网络 → 内核 → 代理 → DNS
+```
+
+通用参数：`-Dir` 指定 sing-box 运行目录（默认脚本所在目录）、`-Iface` 指定网卡名（默认 `WLAN`）。
+
+## TUN 模式切换
+
+`sb.ps1 tun on` 会把 `config.tun-on.json` 复制为 `config.json` 并重启内核，`tun off` 反之。差异仅在于 `tun-in` 入站是否存在：
+
+- **TUN 开启**：全局接管，WSL2、安卓模拟器、不读系统代理的程序都会走分流。
+- **TUN 关闭**：只有 `127.0.0.1:5330` 与 DNS 端口生效，依赖程序自行读取系统代理。
+
+## 已验证效果
+
+在 Windows 11 + sing-box 1.14.10 实测：
+
+| 项目 | 结果 |
+| --- | --- |
+| `sing-box check` 三份配置 | 全部 rc=0 |
+| 境外域名 AAAA | 空应答（无 AAAA 记录） |
+| 国内域名 AAAA | 保留 AAAA，可直连 |
+| 国内 IPv6 直连延迟 | 0.09–0.11s |
+| npm registry 联通 | 5/5 请求 200 |
+| 出口 IP | 与 selector 当前节点一致 |
+
+## 坑与版本差异（sing-box 1.14）
+
+1. **`reject` 不能用在 DNS AAAA 规则上**。`{"query_type":["AAAA"],"action":"reject"}` 返回 `REFUSED`(rcode=5)，客户端会判定 DNS 不可用并回退到其他通道拿到 IPv6，导致分流失效。必须改用 `"action": "predefined"` 返回空应答。
+2. **`route` 层的 `ip_version` 已废弃**，IPv6 判定要写进 `route.rules` 的 `logical` 子规则里。
+3. **`response_answer` 在 1.14 中是 `[]option.DNSRecordOptions`**，不接受字符串或字符串数组；`respond` 动作也不支持 `rcode` 字段。
+4. **`dns` 入站类型在 1.14.10 中不存在**，本地 DNS 监听需用 `direct` 入站 + `hijack-dns` 路由规则实现。
+5. **PowerShell 5.1 的 `Set-Content` / `Out-File` 写 UTF-8 会带 BOM**，JSON 带 BOM 会让 sing-box 解析失败。改配置请用无 BOM 的方式（`[IO.File]::WriteAllText` 或 Python `encoding='utf-8', newline='\n'`）。
+6. **`.ps1` 含中文时请保存为 UTF-8 with BOM**，否则 PowerShell 5.1 按 ANSI 解码会乱码。
+7. **`auto_route` 需要管理员权限**，非管理员运行时 TUN 会起不来，脚本对此有显式检查。
+
+## 安全提示
+
+- 本仓库**不包含** `sing-box.exe`、`wintun.dll` 等二进制文件，也不包含任何真实服务器地址与凭据。
+- 配置中 `tls.insecure: true` 仅用于自签证书场景，若你的节点有正规证书，请改为 `false` 并配置 `server_name`。
+- `clash_api` 无鉴权，已限制在 `127.0.0.1`，请勿改为对外监听。
+- 系统 DNS / 代理的修改均作用于当前用户与指定网卡，`sb.ps1 dns off` / `proxy off` 可还原。
+
+## 排错
+
+见 [docs/architecture.md](docs/architecture.md)。常见入口：
+
+```powershell
+.\sb.ps1 status
+.\sb.ps1 log 100
+nslookup example.com 127.0.0.1         # 走 sing-box DNS
+nslookup example.com 127.0.0.2         # 系统 DNS 接管入口
+```
+
+## License
+
+[MIT](LICENSE)。`rulesets/` 下的 `.srs` 规则集源自 [sing-box](https://github.com/SagerNet/sing-box) 生态的 geosite / geoip 数据，遵循其上游许可。

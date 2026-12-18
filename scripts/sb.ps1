@@ -14,7 +14,8 @@
     .\sb.ps1 all on|off        代理 + DNS 一起开关
     .\sb.ps1 tun on|off        TUN 全局接管开关（覆盖 WSL2/安卓模拟器），需管理员
     .\sb.ps1 autostart         开机自启入口：等待网络 -> 启动内核 -> 代理 + DNS
-    .\sb.ps1 node [名称]       查看/切换出口节点 (sg01|sg02|hk01|hk02)
+    .\sb.ps1 node [名称]       查看/切换 IPv4 出口节点 (sg01|sg02|hk01|hk02)
+    .\sb.ps1 node6 [名称]      查看/切换 IPv6 出口节点 (默认 hk01|hk02)
     .\sb.ps1 trace             查看出口 IP 与线路
     .\sb.ps1 log [行数]        查看日志
 #>
@@ -167,19 +168,35 @@ function Show-Status {
   }
 }
 
-function Show-Node {
-  try {
-    $now = Invoke-RestMethod -Uri "http://$apiAddr/proxies/proxy" -TimeoutSec 5
-    Write-Host ("当前节点: {0}" -f $now.now) -ForegroundColor Green
-    Write-Host ("可选节点: {0}" -f ($now.all -join ', '))
-  } catch { Write-Host '无法连接 clash_api，确认内核已启动' -ForegroundColor Red }
+function Get-Selector([string]$sel) {
+  try { Invoke-RestMethod -Uri "http://$apiAddr/proxies/$sel" -TimeoutSec 5 } catch { $null }
 }
 
-function Switch-Node([string]$name) {
+function Show-Node {
+  $any = $false
+  foreach ($sel in @('proxy', 'proxy6')) {
+    $r = Get-Selector $sel
+    if ($r) {
+      $any = $true
+      $label = if ($sel -eq 'proxy6') { 'v6 节点 (proxy6)' } else { 'v4 节点 (proxy) ' }
+      Write-Host ("{0}: {1}" -f $label, $r.now) -ForegroundColor Green
+      Write-Host ("  可选: {0}" -f ($r.all -join ', '))
+    }
+  }
+  if (-not $any) { Write-Host '无法连接 clash_api，确认内核已启动' -ForegroundColor Red }
+}
+
+function Switch-Node([string]$name, [string]$sel = 'proxy') {
+  $r = Get-Selector $sel
+  if (-not $r) { Write-Host '无法连接 clash_api，确认内核已启动' -ForegroundColor Red; return }
+  if ($r.all -notcontains $name) {
+    Write-Host ("{0} 的成员不含 {1}，可选: {2}" -f $sel, $name, ($r.all -join ', ')) -ForegroundColor Yellow
+    return
+  }
   try {
-    Invoke-RestMethod -Uri "http://$apiAddr/proxies/proxy" -Method Put -ContentType 'application/json' -Body (@{ name = $name } | ConvertTo-Json) -TimeoutSec 5 | Out-Null
+    Invoke-RestMethod -Uri "http://$apiAddr/proxies/$sel" -Method Put -ContentType 'application/json' -Body (@{ name = $name } | ConvertTo-Json) -TimeoutSec 5 | Out-Null
     Start-Sleep -Milliseconds 800
-    Write-Host "已切换到 $name" -ForegroundColor Green
+    Write-Host ("已切换 {0} -> {1}" -f $sel, $name) -ForegroundColor Green
   } catch { Write-Host "切换失败: $($_.Exception.Message)" -ForegroundColor Red }
 }
 
@@ -196,7 +213,8 @@ switch ($Action.ToLower()) {
   'restart' { Stop-Sb; Start-Sb }
   'status'  { Show-Status }
   'trace'   { Show-Trace }
-  'node'    { if ($Node) { Switch-Node $Node } else { Show-Node } }
+  'node'    { if ($Node) { Switch-Node $Node 'proxy' } else { Show-Node } }
+  'node6'   { if ($Node) { Switch-Node $Node 'proxy6' } else { Show-Node } }
   'proxy'   { if ($Node -eq 'on') { Set-ProxyOn } elseif ($Node -eq 'off') { Set-ProxyOff } else { Get-SysProxy | Format-List } }
   'dns'     { if ($Node -eq 'on') { Set-DnsOn } elseif ($Node -eq 'off') { Set-DnsOff } else { Get-DnsClientServerAddress -InterfaceAlias $iface | Format-Table AddressFamily,ServerAddresses -AutoSize } }
   'all'     { if ($Node -eq 'on') { Set-ProxyOn; Set-DnsOn } elseif ($Node -eq 'off') { Set-ProxyOff; Set-DnsOff } }
@@ -211,5 +229,5 @@ switch ($Action.ToLower()) {
     Show-Status
   }
   'log'     { $n = if ($Node) { [int]$Node } else { 30 }; Get-Content $logPath -Tail $n }
-  default   { Write-Host '未知动作，可用: status|start|stop|restart|proxy|dns|all|tun|autostart|node|trace|log' -ForegroundColor Yellow }
+  default   { Write-Host '未知动作，可用: status|start|stop|restart|proxy|dns|all|tun|autostart|node|node6|trace|log' -ForegroundColor Yellow }
 }

@@ -25,12 +25,6 @@
           "geosite-cn"
         ],
         "server": "dns-direct"
-      },
-      {
-        "query_type": [
-          "AAAA"
-        ],
-        "action": "predefined"
       }
     ],
     "final": "dns-proxy",
@@ -99,6 +93,15 @@
         "hk02"
       ],
       "default": "sg01"
+    },
+    {
+      "type": "selector",
+      "tag": "proxy6",
+      "outbounds": [
+        "hk01",
+        "hk02"
+      ],
+      "default": "hk01"
     },
     {
       "type": "http",
@@ -174,20 +177,11 @@
         "outbound": "direct"
       },
       {
-        "type": "logical",
-        "mode": "and",
-        "rules": [
-          {
-            "ip_version": 6
-          },
-          {
-            "rule_set": [
-              "geoip-cn"
-            ],
-            "invert": true
-          }
+        "ip_cidr": [
+          "::/0"
         ],
-        "action": "reject"
+        "action": "route",
+        "outbound": "proxy6"
       }
     ],
     "rule_set": [

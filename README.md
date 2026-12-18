@@ -1,10 +1,21 @@
+---
+AIGC:
+    Label: "1"
+    ContentProducer: 001191440300708461136T1XGW3
+    ProduceID: 09f8934c4e2b37dbc283faae4b8c58a5_5d1b5d60faea11f1a94f525400de85a5
+    ReservedCode1: rp8c8Hk7cQiEwA3P+Q+TyH8UonWZW+Zglj/mAugedCLqjOZXj6Ci0lvZUkMasWNovMJtZqDOfdilqJTq1haQ1t7VB9ZysL2SGYUadzPQvNrmo0pTSIZJtRMGF6z4ayemGXMo36pHZU3uYKLQSoHBLO3kmPkcni1+ivPh77TED4XbfZFl2ZcN9KiU1aM=
+    ContentPropagator: 001191440300708461136T1XGW3
+    PropagateID: 09f8934c4e2b37dbc283faae4b8c58a5_5d1b5d60faea11f1a94f525400de85a5
+    ReservedCode2: rp8c8Hk7cQiEwA3P+Q+TyH8UonWZW+Zglj/mAugedCLqjOZXj6Ci0lvZUkMasWNovMJtZqDOfdilqJTq1haQ1t7VB9ZysL2SGYUadzPQvNrmo0pTSIZJtRMGF6z4ayemGXMo36pHZU3uYKLQSoHBLO3kmPkcni1+ivPh77TED4XbfZFl2ZcN9KiU1aM=
+---
+
 # sing-box Windows 分流方案
 
 一套在 **Windows 11** 上开箱可用的 [sing-box](https://github.com/SagerNet/sing-box) 本机分流配置与 PowerShell 管理脚本。
 
-核心目标：**DNS 去污染 + 境内直连 / 境外走代理 + 国内 IPv6 保留 + 境外 IPv6 静默丢弃**，同时提供系统代理与 TUN 两种接管模式，以及一个命令管理启停、节点切换、状态自检的脚本。
+核心目标：**DNS 去污染 + 境内直连 / 境外走代理 + 国内外全双栈 IPv6**，同时提供系统代理与 TUN 两种接管模式，以及一个命令管理启停、节点切换、状态自检的脚本。
 
-> 仓库内所有代理服务器地址均已脱敏为文档保留网段（`203.0.113.0/24`），使用前必须替换为你自己的节点。
+> 仓库内所有代理服务器地址均已脱敏为文档保留网段（`203.0.113.0/24`），IPv6 出口示例脱敏为 `2001:db8::/32`，使用前必须替换为你自己的节点。
 
 ## 特性
 
@@ -12,9 +23,9 @@
 | --- | --- |
 | DNS 去污染 | 分流 DNS：`geosite-cn` 走阿里 `223.5.5.5`，其余走 Cloudflare DoH 并经代理出站 |
 | 按域名/地域分流 | `geosite-cn` + `geoip-cn` 规则集命中即 `direct`，其余 `final: proxy` |
-| 国内 IPv6 可用 | 保留国内 AAAA 解析结果，v6 直连不被拦截 |
-| 境外 IPv6 丢弃 | 逻辑规则 `ip_version=6 AND NOT geoip-cn` → `reject`，避免走代理的 v6 握手劣化 |
-| 客户端兼容的 AAAA 策略 | 全域 AAAA 查询返回 `predefined` 空应答（NOERROR），而非 `REFUSED` |
+| 国内 IPv6 可用 | 保留国内 AAAA 解析结果，v6 按 `geoip-cn` 直连，不经代理 |
+| 境外 IPv6 可用 | 规则 `ip_cidr: ::/0` → `proxy6` 选择器，由具备 v6 出口的节点承载 |
+| v6 出口节点独立 | `proxy6` 默认 hk 节点；v4 仍走 `proxy`（sg 节点），互不影响 |
 | 双接管模式 | `config.tun-on.json` 全局接管（覆盖 WSL2 / 安卓模拟器）；`config.tun-off.json` 仅代理端口 |
 | 系统级接管自动化 | 一键写注册表系统代理、`netsh` 切换系统 DNS 并可在关闭时还原 DHCP |
 | 节点热切换 | 内置 `selector` 出站，通过 `clash_api`（127.0.0.1:9091）查询与切换 |
@@ -116,8 +127,9 @@ Copy-Item .\sing-box.exe, .\wintun.dll $dest
 DNS 规则按顺序生效：
 
 1. `rule_set: geosite-cn` → `dns-direct`（国内域名不下发到境外 DoH）
-2. `query_type: AAAA` → `action: predefined`（空应答，见下文"坑与版本差异"）
-3. 其余 → `final: dns-proxy`，且 `strategy: prefer_ipv4`
+2. 其余 → `final: dns-proxy`，且 `strategy: prefer_ipv4`
+
+AAAA 查询不再做任何拦截或清空，国内外域名均返回真实 AAAA 记录。`strategy: prefer_ipv4` 只影响双栈域名在**连接**时的地址族偏好（客户端仍可直接用 IPv6 字面量或 `curl -6`），改成 `prefer_ipv6` 即让双栈域名优先走 v6。
 
 ### 路由
 
@@ -128,8 +140,10 @@ DNS 规则按顺序生效：
 | 3 | `network: udp, port: 443` | `reject`，阻断 QUIC，强制回落 TCP |
 | 4 | `ip_is_private: true` | `direct`，内网地址不走代理 |
 | 5 | `geosite-cn` 或 `geoip-cn` | `direct` |
-| 6 | `ip_version: 6` 且 **不** 属 `geoip-cn` | `reject` |
+| 6 | `ip_cidr: ["::/0"]`（此前的规则已放行国内 v6，故剩下均为境外 v6） | `proxy6` |
 | — | `final` | `proxy` |
+
+`proxy6` 是独立的 `selector`，成员仅放具备 IPv6 出口的节点（默认 `hk01`/`hk02`）。IPv4 与境外 IPv6 因此可以走不同落地：`sb.ps1 node` 切 v4 节点，`sb.ps1 node6` 切 v6 节点。
 
 ### 入站端口
 
@@ -174,16 +188,23 @@ DNS 规则按顺序生效：
 | 项目 | 结果 |
 | --- | --- |
 | `sing-box check` 三份配置 | 全部 rc=0 |
-| 境外域名 AAAA | 空应答（无 AAAA 记录） |
+| 境外域名 AAAA | 真实 AAAA（如 www.google.com → 2001:4860:482a:7700::） |
 | 国内域名 AAAA | 保留 AAAA，可直连 |
-| 国内 IPv6 直连延迟 | 0.09–0.11s |
+| 国内 IPv6 直连延迟 | 0.09–0.11s（www.taobao.com） |
+| 境外 IPv6 出口 | `2001:db8:c03:1::71`（hk 节点），ipv6.icanhazip.com HTTP 200 |
+| 境外 IPv6 网站 | www.google.com `curl -6` → 302，总耗时 0.93s |
 | npm registry 联通 | 5/5 请求 200 |
 | 出口 IP | 与 selector 当前节点一致 |
 
 ## 坑与版本差异（sing-box 1.14）
 
-1. **`reject` 不能用在 DNS AAAA 规则上**。`{"query_type":["AAAA"],"action":"reject"}` 返回 `REFUSED`(rcode=5)，客户端会判定 DNS 不可用并回退到其他通道拿到 IPv6，导致分流失效。必须改用 `"action": "predefined"` 返回空应答。
-2. **`route` 层的 `ip_version` 已废弃**，IPv6 判定要写进 `route.rules` 的 `logical` 子规则里。
+1. **`route` 层的 `ip_version` 已废弃**，IPv6 判定要写进 `route.rules` 的 `logical` 子规则里；若只想"除国内外全走某个出口"，直接用 `ip_cidr: ["::/0"]` 排在 `geoip-cn → direct` 之后更简单。
+2. **并非所有节点都能出 IPv6**。同一份配置在纯 IPv4 落地（sg）上 `curl -6` 会连接失败（http=000），必须用 `proxy6` 选择器把 v6 流量引到具备 v6 出口的节点。判定方法：
+   ```powershell
+   curl.exe -6 -x http://127.0.0.1:5330 https://ipv6.icanhazip.com
+   ```
+   有 IPv6 地址返回才算可用。
+3. **`http` 类型出站不支持 UDP 与 ICMP**，因此境外 v6 的 QUIC 已被 `udp/443 → reject` 规则挡回 TCP，`ping -6` 对境外地址的结果不可作为连通性判据，以 `curl -6` 的 HTTP 状态码为准。
 3. **`response_answer` 在 1.14 中是 `[]option.DNSRecordOptions`**，不接受字符串或字符串数组；`respond` 动作也不支持 `rcode` 字段。
 4. **`dns` 入站类型在 1.14.10 中不存在**，本地 DNS 监听需用 `direct` 入站 + `hijack-dns` 路由规则实现。
 5. **PowerShell 5.1 的 `Set-Content` / `Out-File` 写 UTF-8 会带 BOM**，JSON 带 BOM 会让 sing-box 解析失败。改配置请用无 BOM 的方式（`[IO.File]::WriteAllText` 或 Python `encoding='utf-8', newline='\n'`）。
@@ -211,3 +232,4 @@ nslookup example.com 127.0.0.2         # 系统 DNS 接管入口
 ## License
 
 [MIT](LICENSE)。`rulesets/` 下的 `.srs` 规则集源自 [sing-box](https://github.com/SagerNet/sing-box) 生态的 geosite / geoip 数据，遵循其上游许可。
+*（内容由AI生成，仅供参考）*

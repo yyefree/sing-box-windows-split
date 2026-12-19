@@ -21,7 +21,7 @@ AIGC:
 
 | 能力 | 实现方式 |
 | --- | --- |
-| DNS 去污染 | 分流 DNS：`geosite-cn` 走阿里 `223.5.5.5`，其余走 Cloudflare DoH 并经代理出站 |
+| DNS 去污染 | 分流 DNS：`geosite-cn` 与时间同步域名走阿里 `223.5.5.5`；境外 A/AAAA 走 `fakeip` 假地址，真实解析在代理侧完成 |
 | 按域名/地域分流 | `geosite-cn` + `geoip-cn` 规则集命中即 `direct`，其余 `final: proxy` |
 | 国内 IPv6 可用 | 保留国内 AAAA 解析结果，v6 按 `geoip-cn` 直连，不经代理 |
 | 境外 IPv6 可用 | 规则 `ip_cidr: ::/0` → `proxy6` 选择器，由具备 v6 出口的节点承载 |
@@ -30,26 +30,31 @@ AIGC:
 | 系统级接管自动化 | 一键写注册表系统代理、`netsh` 切换系统 DNS 并可在关闭时还原 DHCP |
 | 节点热切换 | 内置 `selector` 出站，通过 `clash_api`（127.0.0.1:9091）查询与切换 |
 | 开机自启 | 计划任务 + `sb.ps1 autostart`，等待网络就绪后依次恢复内核、代理、DNS |
+| 游戏分流 | `game` 独立出站承载 Steam / EA / Battle.net 等 14 个平台域名与 7 组 UDP 端口段，可整体替换为支持 UDP 的节点 |
 
 ## 目录结构
 
 ```
 sing-box-windows-split/
 ├── configs/
-│   ├── config.tun-on.json     # TUN 全局接管配置（推荐）
+│   ├── config.tun-on.json     # TUN 全局接管配置（推荐，含 fakeip 与游戏分流）
 │   └── config.tun-off.json    # 关闭 TUN，仅保留 mixed / dns 端口
 ├── rulesets/
 │   ├── geosite-cn.srs         # 域名规则集（binary 格式）
 │   └── geoip-cn.srs           # IP 规则集（binary 格式）
 ├── scripts/
-│   ├── sb.ps1                 # 主管理脚本
+│   ├── sb.ps1                 # 主管理脚本（切换前校验 + 失败自动回滚）
+│   ├── sb-fakeip.ps1          # fakeip 开关与 DNS 模式切换
 │   ├── install.ps1            # 部署配置与规则集到运行目录
 │   └── register-autostart.ps1 # 注册/删除开机自启计划任务
 ├── docs/
-│   └── architecture.md        # 分流链路、验证方法与排错
+│   ├── architecture.md        # 分流链路、验证方法与排错
+│   ├── verification.md        # 双栈连通性验证报告
+│   └── game-split-template.md # 游戏分流模板与节点填法
 ├── .gitignore
 ├── LICENSE
 └── README.md
+```
 ```
 
 ## 快速开始
@@ -121,15 +126,18 @@ Copy-Item .\sing-box.exe, .\wintun.dll $dest
 
 | tag | 类型 | 地址 | 用途 |
 | --- | --- | --- | --- |
+| `fakeip` | fakeip | `198.18.0.0/15`、`fc00::/18` | 境外域名返回假地址，真实解析在代理侧完成 |
 | `dns-direct` | udp | `223.5.5.5` | 国内域名直连解析，同时作为 `default_domain_resolver` |
-| `dns-proxy` | https | `1.1.1.1` | 境外域名走 DoH，`detour: proxy` 经代理出站 |
+| `dns-proxy` | https | `1.1.1.1` | 兜底 DoH，`detour: proxy` 经代理出站 |
 
 DNS 规则按顺序生效：
 
 1. `rule_set: geosite-cn` → `dns-direct`（国内域名不下发到境外 DoH）
-2. 其余 → `final: dns-proxy`，且 `strategy: prefer_ipv4`
+2. 时间同步白名单（`time.windows.com`、`pool.ntp.org` 等 8 个域名）→ `dns-direct`，避免代理未就绪时系统对时失败
+3. `query_type: [A, AAAA]` → `fakeip`，其余域名的 v4 / v6 一律返回假地址
+4. 其余查询（含 `HTTPS` / `SVCB`）→ `final: dns-proxy`
 
-AAAA 查询不再做任何拦截或清空，国内外域名均返回真实 AAAA 记录。`strategy: prefer_ipv4` 只影响双栈域名在**连接**时的地址族偏好（客户端仍可直接用 IPv6 字面量或 `curl -6`），改成 `prefer_ipv6` 即让双栈域名优先走 v6。
+fakeip 返回的 `198.18.0.0/15` / `fc00::/18` 由 `route.rules` 第 7、8 条接住并转给 `proxy` / `proxy6`，因此本机不再持有可能被污染的境外真实 IP。`strategy: prefer_ipv4` 只影响双栈域名在**连接**时的地址族偏好，改成 `prefer_ipv6` 即让双栈域名优先走 v6。
 
 ### 路由
 
@@ -137,13 +145,20 @@ AAAA 查询不再做任何拦截或清空，国内外域名均返回真实 AAAA 
 | --- | --- | --- |
 | 1 | `action: sniff` | 嗅探域名 / 协议 |
 | 2 | `protocol: dns` | `hijack-dns`，接管 53 端口查询 |
-| 3 | `network: udp, port: 443` | `reject`，阻断 QUIC，强制回落 TCP |
-| 4 | `ip_is_private: true` | `direct`，内网地址不走代理 |
-| 5 | `geosite-cn` 或 `geoip-cn` | `direct` |
-| 6 | `ip_cidr: ["::/0"]`（此前的规则已放行国内 v6，故剩下均为境外 v6） | `proxy6` |
+| 3 | `network: udp, port: 443` | `game`，QUIC / 语音类 UDP 交给游戏出口 |
+| 4 | `domain_suffix:` 游戏平台域名 | `game`，Steam / EA / Battle.net / Epic / Riot / PS / Xbox / 任天堂 / MC |
+| 5 | `port_range: 27000:27100 …` | `game`，游戏联机端口段 |
+| 6 | `network: udp` | `direct`，其余 UDP 兜底，避免 `http` 出站不支持 UDP |
+| 7 | `ip_cidr: 198.18.0.0/15` | `proxy`，fakeip v4 假地址 |
+| 8 | `ip_cidr: fc00::/18` | `proxy6`，fakeip v6 假地址 |
+| 9 | `ip_is_private: true` | `direct`，内网地址不走代理 |
+| 10 | `geosite-cn` 或 `geoip-cn` | `direct` |
+| 11 | `ip_cidr: ["::/0"]`（此前的规则已放行国内 v6，故剩下均为境外 v6） | `proxy6` |
 | — | `final` | `proxy` |
 
 `proxy6` 是独立的 `selector`，成员仅放具备 IPv6 出口的节点（默认 `hk01`/`hk02`）。IPv4 与境外 IPv6 因此可以走不同落地：`sb.ps1 node` 切 v4 节点，`sb.ps1 node6` 切 v6 节点。
+
+`game` 是独立出站，默认 `direct` 占位。若所在网络直连游戏商店不可达（实测 `store.steampowered.com` 解析到 Akamai 日本节点后直连 5s 超时），按 [docs/game-split-template.md](docs/game-split-template.md) 把它换成具备 UDP 能力的节点。
 
 ### 入站端口
 
@@ -174,6 +189,17 @@ AAAA 查询不再做任何拦截或清空，国内外域名均返回真实 AAAA 
 
 通用参数：`-Dir` 指定 sing-box 运行目录（默认脚本所在目录）、`-Iface` 指定网卡名（默认 `WLAN`）。
 
+`sb-fakeip.ps1` 负责 fakeip 模式的切换，只改模板、不重启内核：
+
+```powershell
+.\sb-fakeip.ps1 status     # 查看当前 DNS 模式与配置规则数
+.\sb-fakeip.ps1 apply      # 用 fakeip 版覆盖 config.tun-on.json（覆盖前自动快照）
+.\sb-fakeip.ps1 revert     # 还原 apply 之前的 config.tun-on.json
+.\sb.ps1 tun on            # apply / revert 之后需执行一次才会生效
+```
+
+> `apply` 会用 `config.tun-on.fakeip.json` 覆盖 `config.tun-on.json`，两份模板必须保持规则集一致，否则下次 `tun on` 会丢失游戏分流规则。
+
 ## TUN 模式切换
 
 `sb.ps1 tun on` 会把 `config.tun-on.json` 复制为 `config.json` 并重启内核，`tun off` 反之。差异仅在于 `tun-in` 入站是否存在：
@@ -195,6 +221,10 @@ AAAA 查询不再做任何拦截或清空，国内外域名均返回真实 AAAA 
 | 境外 IPv6 网站 | www.google.com `curl -6` → 302，总耗时 0.93s |
 | npm registry 联通 | 5/5 请求 200 |
 | 出口 IP | 与 selector 当前节点一致 |
+| fakeip 生效 | `nslookup www.google.com 127.0.0.1` 返回 `198.18.x.x` 假地址，`route.rules` 转 `proxy` |
+| HTTPS / SVCB 放行 | 删除 reject 规则后，`UDP is not supported` 报错计数归零，HTTPS/SVCB 查询全部 NOERROR |
+| 游戏分流命中 | 14 个平台域名 + 7 组端口段命中 `game` 出口（默认为 `direct` 占位） |
+| 三份配置一致性 | `config.json` / `config.tun-on.json` / `config.tun-on.fakeip.json` MD5 一致，`check` 全部 rc=0 |
 
 ## 坑与版本差异（sing-box 1.14）
 
@@ -204,12 +234,16 @@ AAAA 查询不再做任何拦截或清空，国内外域名均返回真实 AAAA 
    curl.exe -6 -x http://127.0.0.1:5330 https://ipv6.icanhazip.com
    ```
    有 IPv6 地址返回才算可用。
-3. **`http` 类型出站不支持 UDP 与 ICMP**，因此境外 v6 的 QUIC 已被 `udp/443 → reject` 规则挡回 TCP，`ping -6` 对境外地址的结果不可作为连通性判据，以 `curl -6` 的 HTTP 状态码为准。
-3. **`response_answer` 在 1.14 中是 `[]option.DNSRecordOptions`**，不接受字符串或字符串数组；`respond` 动作也不支持 `rcode` 字段。
-4. **`dns` 入站类型在 1.14.10 中不存在**，本地 DNS 监听需用 `direct` 入站 + `hijack-dns` 路由规则实现。
-5. **PowerShell 5.1 的 `Set-Content` / `Out-File` 写 UTF-8 会带 BOM**，JSON 带 BOM 会让 sing-box 解析失败。改配置请用无 BOM 的方式（`[IO.File]::WriteAllText` 或 Python `encoding='utf-8', newline='\n'`）。
-6. **`.ps1` 含中文时请保存为 UTF-8 with BOM**，否则 PowerShell 5.1 按 ANSI 解码会乱码。
-7. **`auto_route` 需要管理员权限**，非管理员运行时 TUN 会起不来，脚本对此有显式检查。
+3. **`http` 类型出站不支持 UDP 与 ICMP**。早期用 `network: udp, port: 443 → reject` 硬挡 QUIC，副作用是游戏语音、联机 UDP 全部失效；现改为 `udp/443 → game`、其余 `network: udp → direct` 兜底，`ping` 对境外地址仍不可作为连通性判据，以 `curl` 的 HTTP 状态码为准。
+4. **fakeip 必须由 `route.rules` 接住**。`198.18.0.0/15` / `fc00::/18` 的规则要排在 `ip_is_private → direct` **之前**，否则假地址被判定为内网而直连，表现为"能解析、打不开"。`sb.ps1 switch` 前的 `sing-box check` 能拦住语法错误，但拦不住规则顺序错误。
+5. **`HTTPS` / `SVCB` 查询不要 reject**。1.14 下 `query_type: [HTTPS, SVCB] → reject` 会让浏览器与部分 App 反复重试甚至握手失败，实测删除后 `UDP is not supported` 报错归零、HTTP/3 恢复正常。
+6. **`sb-fakeip.ps1 apply` 会覆盖 `config.tun-on.json`**。fakeip 模板若不含游戏分流规则，apply 后下次 `sb.ps1 tun on` 会把规则数从 11 条退回更少版本；改模板时必须与主配置保持同步。
+7. **`response_answer` 在 1.14 中是 `[]option.DNSRecordOptions`**，不接受字符串或字符串数组；`respond` 动作也不支持 `rcode` 字段。
+8. **`dns` 入站类型在 1.14.10 中不存在**，本地 DNS 监听需用 `direct` 入站 + `hijack-dns` 路由规则实现。
+9. **PowerShell 5.1 的 `Set-Content` / `Out-File` 写 UTF-8 会带 BOM**，JSON 带 BOM 会让 sing-box 解析失败。改配置请用无 BOM 的方式（`[IO.File]::WriteAllText` 或 Python `encoding='utf-8', newline='\n'`）。
+10. **`.ps1` 含中文时请保存为 UTF-8 with BOM**，否则 PowerShell 5.1 按 ANSI 解码会乱码。
+11. **`auto_route` 需要管理员权限**，非管理员运行时 TUN 会起不来，脚本对此有显式检查。
+12. **`Stop-Process` 后立即重启会端口占用**，脚本改为先等进程退出再重新监听；日志超过 20 MB 自动轮转，保留 5 份。
 
 ## 安全提示
 

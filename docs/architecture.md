@@ -42,17 +42,22 @@ AIGC:
 ```
 查询 example.com
    │
-   ├─ rule 1: 命中 geosite-cn ? ── 是 ──► dns-direct (223.5.5.5, UDP 直连)
-   │                              └ 否
+   ├─ rule 1: 命中 geosite-cn ? ──────── 是 ──► dns-direct (223.5.5.5, UDP 直连)
+   ├─ rule 2: 命中时间同步白名单 ? ──── 是 ──► dns-direct
+   ├─ rule 3: query_type ∈ {A, AAAA} ? ─ 是 ──► fakeip (198.18.0.0/15 / fc00::/18)
+   │                                             │
+   │                       route.rules 7/8 命中 198.18.0.0/15 或 fc00::/18
+   │                                             └──► proxy / proxy6
    └─ final: dns-proxy (1.1.1.1 DoH, detour=proxy，经代理出站)
-
-A / AAAA 一视同仁，不再对 AAAA 做任何拦截或清空。
 ```
 
 设计要点：
 
 - **国内域名不进境外 DoH**，避免解析绕远和被污染。
-- **AAAA 全量放行**。国内域名由 `dns-direct` 返回运营商 AAAA 并直连；境外域名由 `dns-proxy` 返回真实 AAAA，连接时按 `route.rules` 的 `ip_cidr: ::/0` 转交 `proxy6`。
+- **境外域名走 fakeip**：客户端拿到的是 `198.18.0.0/15` / `fc00::/18` 内的假地址，真正的解析发生在代理服务端，本机不再拿到可能被污染的境外真实 IP。假地址在 `route.rules` 里被无条件转交给 `proxy`（v4）/ `proxy6`（v6），不依赖 `geoip` 判定。
+- **`route.rules` 第 7、8 条是 fakeip 的兜底**：漏掉这两条，假地址会落到 `final: proxy` 之外或被 `ip_is_private` 误判为内网而直连，表现为"域名能解析但打不开"。
+- **HTTPS / SVCB 查询不再 reject**。早期版本用 `query_type: HTTPS/SVCB → reject` 压制 ECH，但 1.14 下浏览器与部分 App 会因查询被拒而重试甚至握手失败，实测删除后 QUIC/HTTP3 恢复正常，故改为放行到 `final: dns-proxy`。
+- **AAAA 全量放行**。国内域名由 `dns-direct` 返回运营商 AAAA 并直连；境外域名由 fakeip 返回假 v6，连接时按 `ip_cidr: fc00::/18` 转交 `proxy6`。
 - **`default_domain_resolver: dns-direct`** 用于解析出站服务器自身域名（如 `hk01.example.com`），避免"解析代理域名又需要代理"的循环依赖。
 
 ## 3. IPv6 策略
@@ -67,14 +72,26 @@ A / AAAA 一视同仁，不再对 AAAA 做任何拦截或清空。
 | 境外 v6 连接 | `ip_cidr: ::/0` → `proxy6` | 需要 v6 出口的落地承载 |
 | 内网 v6 | 放行（`ip_is_private` → direct） | 局域网设备互通 |
 
-关键规则顺序（`route.rules`）：
+完整规则顺序（`route.rules`，自上而下首个命中生效）：
 
-1. `ip_is_private` → direct
-2. `geosite-cn` / `geoip-cn` → direct（国内 v6 在此被放行）
-3. `ip_cidr: ["::/0"]` → proxy6（走到这里的 IPv6 必然是非国内目标）
-4. `final: proxy`（IPv4 境外）
+| # | 规则 | 动作 | 目的 |
+| --- | --- | --- | --- |
+| 1 | `sniff` | - | TUN 下补全域名，后续域名类规则才能生效 |
+| 2 | `protocol: dns` | `hijack-dns` | 把 53 端口查询拉进内建 DNS |
+| 3 | `network: udp` + `port: 443` | `game` | 游戏语音 / QUIC 类 UDP，避免落到不支持 UDP 的节点 |
+| 4 | `domain_suffix:` 游戏平台域名 | `game` | Steam / EA / Battle.net / Epic 等商店与联机域名 |
+| 5 | `port_range:` 游戏端口段 | `game` | 27000-27100、3074、3478-3480、25565、19132-19133、9987 |
+| 6 | `network: udp` | `direct` | **兜底**：其余 UDP 一律直连，规避 `http` 出站不支持 UDP 的报错 |
+| 7 | `ip_cidr: 198.18.0.0/15` | `proxy` | fakeip v4 假地址 → 代理 |
+| 8 | `ip_cidr: fc00::/18` | `proxy6` | fakeip v6 假地址 → 代理 |
+| 9 | `ip_is_private: true` | `direct` | 内网 / 局域网设备互通 |
+| 10 | `geosite-cn` / `geoip-cn` | `direct` | 国内域名与 IP 直连（国内 v6 在此被放行） |
+| 11 | `ip_cidr: ["::/0"]` | `proxy6` | 剩下的 IPv6 必然是非国内目标 |
+| - | `final: proxy` | `proxy` | IPv4 境外兜底 |
 
 因此国内 v6 不会被误送到代理；境外 v6 也不会落到只支持 IPv4 的节点上。
+
+> `game` 出口默认为 `direct` 占位，即游戏流量直连。若所在网络直连游戏商店不可达（实测 `store.steampowered.com` 解析到 Akamai 日本节点后直连 5s 超时），把 `game` 换成具备 UDP 能力的节点即可，详见 `docs/game-split-template.md`。
 
 ### 为什么需要独立的 proxy6
 

@@ -7,6 +7,12 @@
   "dns": {
     "servers": [
       {
+        "type": "fakeip",
+        "tag": "fakeip",
+        "inet4_range": "198.18.0.0/15",
+        "inet6_range": "fc00::/18"
+      },
+      {
         "type": "udp",
         "tag": "dns-direct",
         "server": "223.5.5.5"
@@ -25,10 +31,32 @@
           "geosite-cn"
         ],
         "server": "dns-direct"
+      },
+      {
+        "domain_suffix": [
+          "time.windows.com",
+          "time.cloudflare.com",
+          "time.nist.gov",
+          "time.google.com",
+          "time.apple.com",
+          "pool.ntp.org",
+          "ntp.aliyun.com",
+          "cn.pool.ntp.org"
+        ],
+        "server": "dns-direct"
+      },
+      {
+        "query_type": [
+          "A",
+          "AAAA"
+        ],
+        "server": "fakeip"
       }
     ],
     "final": "dns-proxy",
-    "strategy": "prefer_ipv4"
+    "strategy": "prefer_ipv4",
+    "optimistic": true,
+    "cache_capacity": 4096
   },
   "inbounds": [
     {
@@ -146,6 +174,10 @@
     },
     {
       "type": "direct",
+      "tag": "game"
+    },
+    {
+      "type": "direct",
       "tag": "direct"
     }
   ],
@@ -161,7 +193,60 @@
       {
         "network": "udp",
         "port": 443,
-        "action": "reject"
+        "action": "route",
+        "outbound": "game"
+      },
+      {
+        "domain_suffix": [
+          "steampowered.com",
+          "steamcommunity.com",
+          "steamcontent.com",
+          "ea.com",
+          "blizzard.com",
+          "battle.net",
+          "epicgames.com",
+          "ubisoft.com",
+          "riotgames.com",
+          "playstation.net",
+          "xboxlive.com",
+          "nintendo.net",
+          "minecraft.net",
+          "mojang.com"
+        ],
+        "action": "route",
+        "outbound": "game"
+      },
+      {
+        "port_range": [
+          "27000:27100",
+          "3074:3074",
+          "3478:3480",
+          "4379:4380",
+          "25565:25565",
+          "19132:19133",
+          "9987:9987"
+        ],
+        "action": "route",
+        "outbound": "game"
+      },
+      {
+        "network": "udp",
+        "action": "route",
+        "outbound": "direct"
+      },
+      {
+        "ip_cidr": [
+          "198.18.0.0/15"
+        ],
+        "action": "route",
+        "outbound": "proxy"
+      },
+      {
+        "ip_cidr": [
+          "fc00::/18"
+        ],
+        "action": "route",
+        "outbound": "proxy6"
       },
       {
         "ip_is_private": true,

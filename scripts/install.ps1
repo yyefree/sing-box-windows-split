@@ -24,10 +24,12 @@ if (-not (Test-Path $Dest)) { New-Item -ItemType Directory -Path $Dest -Force | 
 $stamp = Get-Date -Format 'yyyyMMdd_HHmmss'
 $map = @(
   @{ From = (Join-Path $root 'configs\config.tun-on.json');  To = (Join-Path $Dest 'config.tun-on.json') },
+  @{ From = (Join-Path $root 'configs\config.tun-on.fakeip.json'); To = (Join-Path $Dest 'config.tun-on.fakeip.json') },
   @{ From = (Join-Path $root 'configs\config.tun-off.json'); To = (Join-Path $Dest 'config.tun-off.json') },
   @{ From = (Join-Path $root 'rulesets\geosite-cn.srs');     To = (Join-Path $Dest 'geosite-cn.srs') },
   @{ From = (Join-Path $root 'rulesets\geoip-cn.srs');       To = (Join-Path $Dest 'geoip-cn.srs') },
-  @{ From = (Join-Path $root 'scripts\sb.ps1');              To = (Join-Path $Dest 'sb.ps1') }
+  @{ From = (Join-Path $root 'scripts\sb.ps1');              To = (Join-Path $Dest 'sb.ps1') },
+  @{ From = (Join-Path $root 'scripts\sb-fakeip.ps1');       To = (Join-Path $Dest 'sb-fakeip.ps1') }
 )
 
 foreach ($item in $map) {

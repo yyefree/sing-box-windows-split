@@ -52,18 +52,57 @@ function Test-Admin {
   (New-Object Security.Principal.WindowsPrincipal $id).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 }
 
+# 执行 sing-box check，返回退出码与输出。
+# 必须临时把 ErrorActionPreference 切回 Continue：否则 stderr 会被 PowerShell 当
+# NativeCommandError 直接抛出，掩盖掉下面更清晰的失败提示。
+function Invoke-CheckCfg([string]$path) {
+  $old = $ErrorActionPreference
+  $ErrorActionPreference = 'Continue'
+  try {
+    $out = & $exe check -c $path 2>&1
+    return [pscustomobject]@{ Code = $LASTEXITCODE; Out = @($out) }
+  }
+  finally { $ErrorActionPreference = $old }
+}
+
+function Rotate-Log([long]$limitBytes = 20971520, [int]$keep = 5) {
+  if (-not (Test-Path $logPath)) { return }
+  $f = Get-Item $logPath -ErrorAction SilentlyContinue
+  if (-not $f -or $f.Length -le $limitBytes) { return }
+  $sizeMB = [math]::Round($f.Length / 1MB, 2)
+  $arc = Join-Path $dir ('sing-box.{0}.log' -f (Get-Date -Format 'yyyyMMdd-HHmmss'))
+  Move-Item $logPath $arc -Force
+  Write-Host ('日志已归档: {0} ({1} MB)' -f (Split-Path $arc -Leaf), $sizeMB) -ForegroundColor Cyan
+  $old = @(Get-ChildItem $dir -Filter 'sing-box.*.log' -File -ErrorAction SilentlyContinue |
+      Sort-Object LastWriteTime -Descending | Select-Object -Skip $keep)
+  if ($old.Count -gt 0) {
+    $old | ForEach-Object {
+      Write-Host ('  清理旧归档: {0} ({1} MB)' -f $_.Name, [math]::Round($_.Length / 1MB, 2)) -ForegroundColor DarkGray
+    }
+    $old | Remove-Item -Force -ErrorAction SilentlyContinue
+  }
+}
+
 function Start-Sb {
   if (Get-SbProcess) { Write-Host 'sing-box 已在运行' -ForegroundColor Yellow; return }
-  & $exe check -c $cfg | Out-Null
-  if ($LASTEXITCODE -ne 0) { throw 'config.json 校验失败，已中止启动' }
+  Rotate-Log
+  $r = Invoke-CheckCfg $cfg
+  if ($r.Code -ne 0) {
+    $r.Out | ForEach-Object { Write-Host "  $_" -ForegroundColor Red }
+    throw 'config.json 校验失败，已中止启动'
+  }
   Start-Process -FilePath $exe -ArgumentList 'run','-c',$cfg -WorkingDirectory $dir -WindowStyle Hidden
   Start-Sleep -Seconds 3
   if (Get-SbProcess) { Write-Host 'sing-box 已启动' -ForegroundColor Green } else { throw '启动失败，请查看日志' }
 }
 
 function Stop-Sb {
-  Get-SbProcess | ForEach-Object { $_.Kill() }
-  Start-Sleep -Seconds 1
+  $p = Get-SbProcess
+  if (-not $p) { Write-Host 'sing-box 未在运行' -ForegroundColor Yellow; return }
+  $p | ForEach-Object { $_.Kill() }
+  $sw = [Diagnostics.Stopwatch]::StartNew()
+  while ((Get-SbProcess) -and $sw.Elapsed.TotalSeconds -lt 10) { Start-Sleep -Milliseconds 300 }
+  if (Get-SbProcess) { throw 'sing-box 进程 10 秒内未退出，请手动结束后再试' }
   Write-Host 'sing-box 已停止' -ForegroundColor Yellow
 }
 
@@ -96,10 +135,46 @@ function Set-Tun([string]$mode) {
   if (-not (Test-Admin)) { throw '切换 TUN 需要管理员权限，请用管理员 PowerShell 运行' }
   $src = if ($mode -eq 'on') { $cfgTunOn } else { $cfgTunOff }
   if (-not (Test-Path $src)) { throw "缺少模板配置: $src" }
+
+  # 1) 先校验模板：模板不合法绝不覆盖 config.json
+  $r = Invoke-CheckCfg $src
+  if ($r.Code -ne 0) {
+    $r.Out | ForEach-Object { Write-Host "  $_" -ForegroundColor Red }
+    throw ('模板校验失败，未覆盖 config.json: ' + (Split-Path $src -Leaf))
+  }
+  Write-Host ('模板校验通过: ' + (Split-Path $src -Leaf)) -ForegroundColor Green
+
+  # 2) 覆盖前快照当前 config.json
+  $bak = $null
+  if (Test-Path $cfg) {
+    $bak = Join-Path $dir ('config.json.auto-{0}' -f (Get-Date -Format 'yyyyMMdd-HHmmss'))
+    Copy-Item $cfg $bak -Force
+    Write-Host ('已快照当前配置 -> ' + (Split-Path $bak -Leaf)) -ForegroundColor Cyan
+  }
+
   Copy-Item $src $cfg -Force
   Write-Host ("已切换为 TUN {0} 配置，重启内核..." -f $mode) -ForegroundColor Cyan
-  Stop-Sb
-  Start-Sb
+
+  # 3) 重启失败自动回滚
+  try {
+    Stop-Sb
+    Start-Sb
+  }
+  catch {
+    Write-Host ('启动失败: ' + $_.Exception.Message) -ForegroundColor Red
+    if ($bak) {
+      Write-Host ('正在回滚到 ' + (Split-Path $bak -Leaf)) -ForegroundColor Yellow
+      Copy-Item $bak $cfg -Force
+      try {
+        Start-Sb
+        Write-Host '已回滚，内核恢复为切换前配置' -ForegroundColor Yellow
+      }
+      catch {
+        Write-Host '回滚后仍无法启动，请手动检查 config.json 与日志' -ForegroundColor Red
+      }
+    }
+    throw
+  }
   Start-Sleep -Seconds 3
   Show-Tun
 }
